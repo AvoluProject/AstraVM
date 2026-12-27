@@ -1,0 +1,27 @@
+name: AstraVM Build Script CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Bash syntax
+        run: bash -n scripts/build-engine.sh
+      - name: Check CLI argument validation
+        run: |
+          set +e
+          output=$(scripts/build-engine.sh invalid 2>&1)
+          status=$?
+          set -e
+          test "$status" -eq 2
+          echo "$output" | grep -F 'usage:'
