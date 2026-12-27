@@ -1,0 +1,133 @@
+name: AstraVM Android Engine Build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/build-engine.sh"
+      - ".github/workflows/android-engine.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: astravm-android-engine-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_NDK_VERSION: "28.2.13676358"
+  QEMU_IOS_REF: "caccc2bd009c066718695ef20ac83e3541c45fcb"
+  CI_ROOT: ${{ runner.temp }}/astravm-inputs
+
+jobs:
+  android-arm64:
+    name: Build QEMU portable engine for Android arm64-v8a
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/share/swift /usr/local/.ghcup /opt/ghc /usr/local/share/chromium /usr/local/share/powershell /opt/hostedtoolcache/CodeQL || true
+          df -h / | tail -1
+
+      - name: Check out AstraVM
+        uses: actions/checkout@v5
+
+      - name: Check out pinned QEMU source
+        uses: actions/checkout@v5
+        with:
+          repository: blake-lucas/qemu-ios
+          ref: ${{ env.QEMU_IOS_REF }}
+          path: qemu-ios
+          fetch-depth: 1
+
+      - name: Install host tools and Android NDK
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ninja-build pkg-config python3-venv autoconf automake libtool gettext autopoint zstd patch > /dev/null
+          python3 -m venv "$RUNNER_TEMP/meson"
+          "$RUNNER_TEMP/meson/bin/pip" install -q meson==1.10.0 packaging==24.0
+          echo "$RUNNER_TEMP/meson/bin" >> "$GITHUB_PATH"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ANDROID_NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Download QEMU subprojects
+        working-directory: qemu-ios
+        run: |
+          set -euo pipefail
+          meson subprojects download berkeley-softfloat-3 berkeley-testfloat-3 keycodemapdb dtc slirp
+          grep -q udp_refuse_dns subprojects/slirp/src/udp.c
+          grep -q 'even while restricted' subprojects/slirp/src/bootp.c
+
+      - name: Key Android dependency cache
+        id: recipes
+        run: |
+          key=$( { echo "$ANDROID_NDK_VERSION"; cat qemu-ios/contrib/portable/{dependencies.json,crypto-dependencies.json,build-deps.py,build-crypto-deps.py,cache.py,libgpg-error-android-lock.patch} qemu-ios/contrib/ffmpeg/*.patch; } | sha256sum | cut -c1-24)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Android dependency prefixes
+        id: deps
+        uses: actions/cache@v5
+        with:
+          path: |
+            ${{ env.CI_ROOT }}/backend/deps/arm64-v8a
+            ${{ env.CI_ROOT }}/backend/crypto/arm64-v8a
+          key: astravm-android-deps-${{ env.ANDROID_NDK_VERSION }}-${{ steps.recipes.outputs.key }}
+
+      - name: Build pinned Android dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          mkdir -p "$CI_ROOT/backend/deps" "$CI_ROOT/backend/crypto"
+          python3 qemu-ios/contrib/portable/build-deps.py "$CI_ROOT/backend/deps/arm64-v8a" --abi arm64-v8a --ndk "$NDK" --meson meson
+          python3 qemu-ios/contrib/portable/build-crypto-deps.py "$CI_ROOT/backend/crypto/arm64-v8a" --abi arm64-v8a --ndk "$NDK"
+          test -s "$CI_ROOT/backend/deps/arm64-v8a/prefix/lib/libglib-2.0.a"
+          test -s "$CI_ROOT/backend/crypto/arm64-v8a/prefix/lib/libgcrypt.a"
+
+      - name: Build AstraVM Android engine
+        env:
+          QEMU_IOS: ${{ github.workspace }}/qemu-ios
+          LT_INPUTS: ${{ env.CI_ROOT }}
+          ASTRAVM_BUILD_ROOT: ${{ runner.temp }}/astravm-build
+          LT_ENGINE_PGO: "off"
+          ANDROID_HOME: ${{ env.ANDROID_HOME }}
+          ANDROID_NDK_VERSION: ${{ env.ANDROID_NDK_VERSION }}
+          JOBS: "4"
+        run: |
+          set -euo pipefail
+          bash scripts/build-engine.sh android
+          ENGINE="$ASTRAVM_BUILD_ROOT/android/engine/arm64-v8a"
+          test -s "$ENGINE/libqemu-arm.so"
+          test -s "$ENGINE/libc++_shared.so"
+          test -s "$ENGINE/portable-manifest.json"
+          test -s "$ENGINE/notices/manifest.json"
+          sha256sum "$ENGINE/libqemu-arm.so" | tee "$ENGINE/SHA256SUMS"
+          echo "## AstraVM Android engine" >> "$GITHUB_STEP_SUMMARY"
+          echo "- QEMU source: ${{ env.QEMU_IOS_REF }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Target: arm64-v8a / arm-softmmu" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Engine is a compiled portable backend, not evidence of iOS guest boot." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Android engine artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: AstraVM-Android-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/astravm-build/android/engine/arm64-v8a/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: AstraVM-Android-Build-Logs-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/astravm-inputs/backend/
+            ${{ runner.temp }}/astravm-build/obj/android-engine-arm64/
+          if-no-files-found: ignore
+          retention-days: 7
