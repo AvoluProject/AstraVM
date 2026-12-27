@@ -20,7 +20,7 @@ jobs:
       - name: Check CLI argument validation
         run: |
           set +e
-          output=$(scripts/build-engine.sh invalid 2>&1)
+          output=$(bash scripts/build-engine.sh invalid 2>&1)
           status=$?
           set -e
           test "$status" -eq 2
