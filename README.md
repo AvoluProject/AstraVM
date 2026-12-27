@@ -24,11 +24,11 @@ Optional environment: `ANDROID_HOME`, `ANDROID_NDK_VERSION`, `JOBS`, `LT_ENGINE_
 ```sh
 # Linux host engine
 QEMU_IOS=/src/qemu-ios LT_INPUTS=/build-inputs ASTRAVM_BUILD_ROOT=/build \
-  scripts/build-engine.sh linux
+  bash scripts/build-engine.sh linux
 
 # Android arm64-v8a engine
 QEMU_IOS=/src/qemu-ios LT_INPUTS=/build-inputs ASTRAVM_BUILD_ROOT=/build \
-  ANDROID_HOME=/opt/android-sdk scripts/build-engine.sh android
+  ANDROID_HOME=/opt/android-sdk bash scripts/build-engine.sh android
 ```
 
 The script expects the same dependency layout as the former iDroid-X build:
