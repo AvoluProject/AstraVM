@@ -19,7 +19,7 @@ env:
   ANDROID_HOME: /usr/local/lib/android/sdk
   ANDROID_NDK_VERSION: "28.2.13676358"
   QEMU_IOS_REF: "caccc2bd009c066718695ef20ac83e3541c45fcb"
-  CI_ROOT: ${{ runner.temp }}/astravm-inputs
+  CI_ROOT: ${{ github.workspace }}/astravm-inputs
 
 jobs:
   android-arm64:
