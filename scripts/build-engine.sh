@@ -3,6 +3,11 @@
 # It consumes a pinned qemu-ios checkout and dependency prefixes supplied by the caller.
 set -euo pipefail
 
+case "${1:-}" in
+    linux|android) ;;
+    *) echo "usage: $0 {linux|android}" >&2; exit 2 ;;
+esac
+
 : "${QEMU_IOS:?Set QEMU_IOS to the checked-out qemu-ios source directory}"
 : "${LT_INPUTS:?Set LT_INPUTS to the prepared dependency workspace}"
 : "${ASTRAVM_BUILD_ROOT:?Set ASTRAVM_BUILD_ROOT to the build output root}"
