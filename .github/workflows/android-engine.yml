@@ -7,9 +7,15 @@ on:
       - "scripts/build-engine.sh"
       - ".github/workflows/android-engine.yml"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag, for example v0.1.0-alpha.1. Leave empty for a build artifact only."
+        required: false
+        type: string
+        default: ""
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: astravm-android-engine-${{ github.ref }}
@@ -91,6 +97,7 @@ jobs:
 
       - name: Build AstraVM Android engine
         env:
+          RELEASE_TAG: ${{ github.event.inputs.release_tag || '' }}
           QEMU_IOS: ${{ github.workspace }}/qemu-ios
           LT_INPUTS: ${{ env.CI_ROOT }}
           ASTRAVM_BUILD_ROOT: ${{ runner.temp }}/astravm-build
@@ -106,17 +113,91 @@ jobs:
           test -s "$ENGINE/libc++_shared.so"
           test -s "$ENGINE/portable-manifest.json"
           test -s "$ENGINE/notices/manifest.json"
-          sha256sum "$ENGINE/libqemu-arm.so" | tee "$ENGINE/SHA256SUMS"
+          VERSION="${RELEASE_TAG:-0.0.0-dev+${GITHUB_SHA:0:12}}"
+          if [[ -n "$RELEASE_TAG" && ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $RELEASE_TAG (expected vMAJOR.MINOR.PATCH[-prerelease])" >&2
+            exit 2
+          fi
+          export VERSION
+          python3 - "$ENGINE" <<'PY'
+          import hashlib, json, os, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          def sha(name):
+              h = hashlib.sha256()
+              with (root / name).open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+          manifest = {
+              "schema_version": 1,
+              "component_id": "astravm-android-arm64",
+              "component_name": "AstraVM Android ARM64 Engine",
+              "version": os.environ["VERSION"],
+              "source_repository": "https://github.com/AvoluProject/AstraVM",
+              "source_commit": os.environ["GITHUB_SHA"],
+              "upstream_repository": "https://github.com/blake-lucas/qemu-ios",
+              "upstream_commit": os.environ["QEMU_IOS_REF"],
+              "platform": "android",
+              "host_abi": "arm64-v8a",
+              "guest_architecture": "arm",
+              "qemu_target": "arm-softmmu",
+              "engine_binary": "libqemu-arm.so",
+              "runtime_libraries": ["libc++_shared.so"],
+              "capabilities": ["tcg", "portable-runtime-abi"],
+              "limitations": {
+                  "iphone_x_t8015_board": False,
+                  "ios_11_boot_verified": False,
+                  "springboard_verified": False
+              },
+              "files": {
+                  "libqemu-arm.so": sha("libqemu-arm.so"),
+                  "libc++_shared.so": sha("libc++_shared.so"),
+                  "portable-manifest.json": sha("portable-manifest.json")
+              }
+          }
+          (root / "astravm-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          PY
+          (cd "$ENGINE" && sha256sum libqemu-arm.so libc++_shared.so portable-manifest.json astravm-manifest.json > SHA256SUMS)
+          mkdir -p "$ASTRAVM_BUILD_ROOT/release"
+          PACKAGE="$ASTRAVM_BUILD_ROOT/release/AstraVM-Android-arm64-$VERSION.tar.gz"
+          tar -C "$ASTRAVM_BUILD_ROOT/android/engine" -czf "$PACKAGE" arm64-v8a
+          sha256sum "$PACKAGE" > "$PACKAGE.sha256"
+          cp "$ENGINE/astravm-manifest.json" "$ASTRAVM_BUILD_ROOT/release/"
           echo "## AstraVM Android engine" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Version: $VERSION" >> "$GITHUB_STEP_SUMMARY"
           echo "- QEMU source: ${{ env.QEMU_IOS_REF }}" >> "$GITHUB_STEP_SUMMARY"
           echo "- Target: arm64-v8a / arm-softmmu" >> "$GITHUB_STEP_SUMMARY"
           echo "- Engine is a compiled portable backend, not evidence of iOS guest boot." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish versioned engine release
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          PACKAGE="$ASTRAVM_BUILD_ROOT/release/AstraVM-Android-arm64-$RELEASE_TAG.tar.gz"
+          NOTES="$RUNNER_TEMP/astravm-release-notes.md"
+          cat > "$NOTES" <<'EOF'
+          AstraVM Android ARM64 portable engine build.
+
+          Target: Android arm64-v8a host, QEMU arm-softmmu guest.
+          This release is a compiled legacy portable backend only. It does not include an iPhone X/T8015 board and does not claim a verified iOS boot.
+          See the attached astravm-manifest.json and SHA-256 checksums for exact build provenance.
+          EOF
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$PACKAGE" "$PACKAGE.sha256" "$ASTRAVM_BUILD_ROOT/release/astravm-manifest.json" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$PACKAGE" "$PACKAGE.sha256" "$ASTRAVM_BUILD_ROOT/release/astravm-manifest.json" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "AstraVM $RELEASE_TAG" --notes-file "$NOTES" --prerelease
+          fi
 
       - name: Upload Android engine artifact
         uses: actions/upload-artifact@v6
         with:
           name: AstraVM-Android-arm64-${{ github.sha }}
-          path: ${{ runner.temp }}/astravm-build/android/engine/arm64-v8a/
+          path: |
+            ${{ runner.temp }}/astravm-build/android/engine/arm64-v8a/
+            ${{ runner.temp }}/astravm-build/release/
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
